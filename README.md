@@ -44,7 +44,7 @@ AstrBot WebUI → 插件市场 → 从 URL 安装，或：
 
 ```bash
 cd <astrbot_root>/data/plugins
-git clone https://github.com/Nanagokyuu/astrbot_plugin_natural_proactive.git
+git clone https://github.com/lyraster/astrbot_plugin_natural_proactive.git
 ```
 
 需要 AstrBot 4.19.1+（更老的 4.x 未验证）。插件无第三方 Python 依赖。
