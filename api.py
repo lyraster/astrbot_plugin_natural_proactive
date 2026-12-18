@@ -22,7 +22,7 @@ from .scheduler import ProactivePolicy, ProactiveTarget, ProactiveTurnPlan
 
 PLUGIN_ID = "astrbot_plugin_natural_proactive"
 API_VERSION = "natural-proactive.v1"
-REGISTRY_KINDS = ("target_selector", "source_planner", "delivery_listener")
+REGISTRY_KINDS = ("target_selector", "source_planner", "delivery_listener", "delivery_failure_listener")
 
 
 @dataclass(frozen=True)
@@ -105,6 +105,7 @@ class NaturalProactiveAPI:
         self._target_selectors = _REGISTRY["target_selector"]
         self._source_planners = _REGISTRY["source_planner"]
         self._delivery_listeners = _REGISTRY["delivery_listener"]
+        self._delivery_failure_listeners = _REGISTRY.setdefault("delivery_failure_listener", [])
 
     def _add(
         self,
@@ -160,11 +161,27 @@ class NaturalProactiveAPI:
             self._delivery_listeners, "delivery_listener", listener_id, priority, fn
         )
 
+    def register_delivery_failure_listener(
+        self,
+        listener_id: str,
+        fn: Callable[[ProactiveTurnPlan, str], Any],
+        *,
+        priority: int = 100,
+    ) -> str:
+        return self._add(
+            self._delivery_failure_listeners,
+            "delivery_failure_listener",
+            listener_id,
+            priority,
+            fn,
+        )
+
     def unregister(self, token: str) -> bool:
         for bucket in (
             self._target_selectors,
             self._source_planners,
             self._delivery_listeners,
+            self._delivery_failure_listeners,
         ):
             for idx, item in enumerate(bucket):
                 if item.token == token:
@@ -178,6 +195,7 @@ class NaturalProactiveAPI:
             self._target_selectors,
             self._source_planners,
             self._delivery_listeners,
+            self._delivery_failure_listeners,
         ):
             bucket.clear()
 
@@ -186,6 +204,10 @@ class NaturalProactiveAPI:
         """Clear the process-wide registry (test helper)."""
         for bucket in _REGISTRY.values():
             bucket.clear()
+
+    @property
+    def has_source_planners(self) -> bool:
+        return bool(self._source_planners)
 
     def describe(self) -> dict[str, int]:
         return {
@@ -234,4 +256,17 @@ class NaturalProactiveAPI:
             except Exception as exc:
                 logger.warning(
                     "[NaturalProactive] delivery_listener '%s' failed: %s", reg.name, exc
+                )
+
+    async def notify_delivery_failed(self, plan: ProactiveTurnPlan, error: str = "") -> None:
+        for reg in list(self._delivery_failure_listeners):
+            try:
+                res = reg.fn(plan, error)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception as exc:
+                logger.warning(
+                    "[NaturalProactive] delivery_failure_listener '%s' failed: %s",
+                    reg.name,
+                    exc,
                 )

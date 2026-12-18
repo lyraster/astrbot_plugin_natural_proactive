@@ -273,7 +273,7 @@ class NaturalProactivePlugin(Star):
 
     # -- observation ------------------------------------------------------
 
-    @filter.event_message_type(filter.EventMessageType.ALL, priority=-10)
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=250000)
     async def observe_inbound_activity(self, event: AstrMessageEvent) -> None:
         umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
         text = str(getattr(event, "message_str", "") or "").strip()
@@ -300,7 +300,7 @@ class NaturalProactivePlugin(Star):
             store_text=bool(text),
         )
 
-    @filter.on_decorating_result(priority=-50)
+    @filter.on_decorating_result(priority=-2500000)
     async def observe_outbound_reply(self, event: AstrMessageEvent) -> None:
         umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
         if not umo:
@@ -767,9 +767,9 @@ class NaturalProactivePlugin(Star):
     async def _persist_to_host_conversation(
         self, umo: str, assistant_text: str
     ) -> None:
+        now_ts = int(time.time())
         buf = self._recent_turns.get(umo)
         if buf is not None:
-            now_ts = int(time.time())
             clock = format_turn_clock(now_ts, now_ts=now_ts, tz_name=self.policy.timezone)
             speaker = f"[{clock}] 我" if clock else "我"
             buf.append(f"{speaker}: {assistant_text[:120]}")
@@ -784,15 +784,17 @@ class NaturalProactivePlugin(Star):
             cid = await get_cid(umo)
             if not cid:
                 return
+            local_stamp = format_local_ts(now_ts, tz_name=self.policy.timezone)
+            tz_label = "巴黎时间" if self.policy.timezone == "Europe/Paris" else self.policy.timezone
+            marker = f"[主动发起对话 @ {tz_label} {local_stamp}]"
             # Pass plain OpenAI-style dicts so this does not depend on AstrBot
-            # internal classes. The first message is a system event marker, not
-            # a fake user turn: the main model must not believe the user said
-            # "[主动发起对话]".
+            # internal classes. The first message is a system event marker with
+            # explicit timestamp so later replies never misattribute old sends.
             await add_pair(
                 cid=cid,
                 user_message={
                     "role": "system",
-                    "content": [{"type": "text", "text": "[主动发起对话]"}],
+                    "content": [{"type": "text", "text": marker}],
                 },
                 assistant_message={
                     "role": "assistant",
@@ -853,10 +855,17 @@ class NaturalProactivePlugin(Star):
                 return "in_flight_before_send"
             return ""
 
+        last_send_error = ""
+
         async def _try_send(chain: MessageChain) -> bool:
+            nonlocal last_send_error
             try:
-                return bool(await self.context.send_message(plan.umo, chain))
+                ok_send = bool(await self.context.send_message(plan.umo, chain))
+                if not ok_send and not last_send_error:
+                    last_send_error = "send_returned_false"
+                return ok_send
             except Exception as exc:
+                last_send_error = f"{type(exc).__name__}: {exc}"
                 logger.warning(
                     "[NaturalProactive] Send failed for %s: %s: %s",
                     plan.umo,
@@ -890,6 +899,7 @@ class NaturalProactivePlugin(Star):
 
         if require_pre_chain and not sent_pre_media:
             self._skip(plan.umo, "pre_chain_send_failed")
+            await self.extension_api.notify_delivery_failed(plan, last_send_error or "pre_chain_send_failed")
             return False
 
         # 2. Any standalone URL lines in plan.text are NEVER truncated or dropped by max_bubbles
@@ -911,6 +921,7 @@ class NaturalProactivePlugin(Star):
             img_chain = MessageChain([])
             img_chain.file_image(str(plan.image_path))
             if not await _try_send(img_chain):
+                await self.extension_api.notify_delivery_failed(plan, last_send_error or "image_send_failed")
                 return False
             sent_image = True
 
@@ -931,6 +942,7 @@ class NaturalProactivePlugin(Star):
                 chain.file_image(str(plan.image_path))
             if not await _try_send(chain):
                 if not sent_lines and not sent_image and not sent_pre_media and not sent_urls:
+                    await self.extension_api.notify_delivery_failed(plan, last_send_error or "text_send_failed")
                     return False
                 break
             sent_lines.append(line)
@@ -938,10 +950,21 @@ class NaturalProactivePlugin(Star):
                 sent_image = True
 
         if not sent_lines and not sent_image and not sent_pre_media and not sent_urls:
+            if last_send_error:
+                await self.extension_api.notify_delivery_failed(plan, last_send_error)
             return False
 
         if record:
             recorded_parts = list(sent_lines)
+            if sent_image:
+                nested_plan = meta.get("plan") if isinstance(meta.get("plan"), dict) else {}
+                img_summary = str(
+                    meta.get("image_summary")
+                    or nested_plan.get("record_summary")
+                    or ""
+                ).strip()[:80]
+                img_marker = f"[发送图片: {img_summary}]" if img_summary else "[发送图片]"
+                recorded_parts.insert(0, img_marker)
             if sent_pre_media and fallback_url and fallback_url not in "\n".join(recorded_parts):
                 recorded_parts.insert(0, f"[分享链接: {fallback_url}]")
             elif sent_urls:
@@ -963,8 +986,8 @@ class NaturalProactivePlugin(Star):
                 sent_at=now_ts,
                 next_global_allowed_ts=next_allowed,
             )
-            if policy.persist_to_conversation_history and text:
-                await self._persist_to_host_conversation(plan.umo, text)
+            if policy.persist_to_conversation_history and (text or sent_image):
+                await self._persist_to_host_conversation(plan.umo, text or "[发送图片]")
             await self.extension_api.notify_delivered(replace(plan, text=text))
             logger.info(
                 "[NaturalProactive] Sent (%s / %s): %s",
@@ -1069,6 +1092,9 @@ class NaturalProactivePlugin(Star):
                     continue
 
                 target = await self._with_context(target, policy)
+                start_user_msg_ts = int(self._last_user_msg_ts.get(target.umo, 0) or 0)
+                if self.extension_api.has_source_planners:
+                    generation_attempts += 1
                 plan = await self.extension_api.plan_from_sources(
                     SourcePlanContext(
                         target=target,
@@ -1077,7 +1103,12 @@ class NaturalProactivePlugin(Star):
                         recent_global_keys=recent_global_keys,
                     )
                 )
+                if plan is not None and start_user_msg_ts > int(plan.created_user_msg_ts or 0):
+                    plan = replace(plan, created_user_msg_ts=start_user_msg_ts)
                 if plan is None:
+                    if self.extension_api.has_source_planners:
+                        self._skip(target.umo, "no_source_plan")
+                        continue
                     generation_attempts += 1
                     plan = await self._generate_with_provider(
                         target=target, policy=policy, now_ts=ts
@@ -1271,11 +1302,25 @@ class NaturalProactivePlugin(Star):
         if sent_today >= policy.daily_cap:
             return "daily_cap"
 
+        last_sent = (await self._to_thread(self.store.latest_for_umo, umo)) or 0
         streak = (await self._to_thread(self.store.unanswered_streak, umo)) or 0
+        if streak > 0 and last_sent > 0 and target.last_user_msg_ts > last_sent:
+            cleared = await self._to_thread(
+                self.store.clear_unanswered, umo, ts=target.last_user_msg_ts
+            )
+            if cleared:
+                logger.info(
+                    "[NaturalProactive] Reconciled %d unanswered delivery(ies) for %s "
+                    "(last_user_msg_ts=%d > last_sent=%d).",
+                    cleared,
+                    umo,
+                    target.last_user_msg_ts,
+                    last_sent,
+                )
+            streak = 0
         if streak >= policy.max_unanswered:
             return "unanswered_limit"
 
-        last_sent = (await self._to_thread(self.store.latest_for_umo, umo)) or 0
         if last_sent > 0:
             if is_group:
                 cooldown = policy.group_cooldown_seconds
