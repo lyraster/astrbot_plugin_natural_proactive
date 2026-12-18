@@ -239,6 +239,38 @@ class NaturalProactivePlugin(Star):
         except Exception:
             return False
 
+    @staticmethod
+    def _has_real_inbound_content(event: AstrMessageEvent, text: str) -> bool:
+        """Return False for platform notices (e.g. OneBot typing/poke) or empty non-message events."""
+        msg_obj = getattr(event, "message_obj", None)
+        raw_msg = getattr(msg_obj, "raw_message", None)
+        if isinstance(raw_msg, dict):
+            post_type = str(raw_msg.get("post_type") or "").strip().lower()
+            if post_type and post_type != "message":
+                return False
+        if text:
+            return True
+        chain = getattr(msg_obj, "message", None)
+        if chain is None:
+            getter = getattr(event, "get_messages", None)
+            if callable(getter):
+                try:
+                    chain = getter()
+                except Exception:
+                    chain = None
+        if not chain:
+            return False
+        for comp in chain:
+            if isinstance(comp, Plain):
+                if str(getattr(comp, "text", "") or "").strip():
+                    return True
+                continue
+            cname = type(comp).__name__.lower()
+            if cname in ("poke", "notice", "unknown"):
+                continue
+            return True
+        return False
+
     # -- observation ------------------------------------------------------
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=-10)
@@ -246,6 +278,8 @@ class NaturalProactivePlugin(Star):
         umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
         text = str(getattr(event, "message_str", "") or "").strip()
         if not umo or text.startswith("/"):
+            return
+        if not self._has_real_inbound_content(event, text):
             return
         is_private = self._is_private(event)
         if not is_private and not self.policy.enable_group_proactive:
