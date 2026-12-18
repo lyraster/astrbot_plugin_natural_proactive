@@ -814,17 +814,31 @@ class NaturalProactivePlugin(Star):
         now_ts: int,
         record: bool = True,
     ) -> bool:
-        lines = [
-            clamp_bubble_text(line.strip(), max_chars=policy.max_chars_per_bubble)
-            for line in plan.text.splitlines()
-            if line.strip()
-        ][: policy.max_bubbles]
-        if not lines and not plan.image_path:
+        raw_lines = [line.strip() for line in plan.text.splitlines() if line.strip()]
+        url_lines: list[str] = []
+        text_lines: list[str] = []
+        for raw in raw_lines:
+            if (raw.startswith("http://") or raw.startswith("https://")) and " " not in raw:
+                if raw not in url_lines:
+                    url_lines.append(raw)
+            else:
+                text_lines.append(
+                    clamp_bubble_text(raw, max_chars=policy.max_chars_per_bubble)
+                )
+        lines = [line for line in text_lines if line][: policy.max_bubbles]
+        meta = plan.metadata if isinstance(plan.metadata, dict) else {}
+        pre_chains = [c for c in (meta.get("pre_chains") or ()) if c is not None]
+        fallback_url = str(meta.get("fallback_url") or "").strip()
+        require_pre_chain = bool(meta.get("require_pre_chain"))
+
+        if not lines and not url_lines and not plan.image_path and not pre_chains and not fallback_url:
             return False
 
         bubble_flow = self._find_bubble_flow_api()
         sent_lines: list[str] = []
         sent_image = False
+        sent_pre_media = False
+        sent_urls: list[str] = []
 
         def _pre_send_abort_reason() -> str:
             if not self._enabled:
@@ -851,6 +865,44 @@ class NaturalProactivePlugin(Star):
                 )
                 return False
 
+        # 1. Pre-built media/card chains (e.g. QQ Bilibili miniapp card), with intact URL fallback
+        if pre_chains:
+            abort_reason = _pre_send_abort_reason()
+            if abort_reason:
+                self._skip(plan.umo, abort_reason)
+                return False
+            all_ok = True
+            for pc in pre_chains:
+                if not await _try_send(pc):
+                    all_ok = False
+                    break
+            if all_ok:
+                sent_pre_media = True
+
+        if not sent_pre_media and fallback_url:
+            abort_reason = _pre_send_abort_reason()
+            if abort_reason:
+                self._skip(plan.umo, abort_reason)
+                return False
+            if await _try_send(MessageChain([Plain(fallback_url)])):
+                sent_pre_media = True
+                sent_urls.append(fallback_url)
+
+        if require_pre_chain and not sent_pre_media:
+            self._skip(plan.umo, "pre_chain_send_failed")
+            return False
+
+        # 2. Any standalone URL lines in plan.text are NEVER truncated or dropped by max_bubbles
+        for u in url_lines:
+            if u in sent_urls or (sent_pre_media and u == fallback_url):
+                continue
+            abort_reason = _pre_send_abort_reason()
+            if abort_reason:
+                self._skip(plan.umo, abort_reason)
+                return bool(sent_pre_media or sent_urls)
+            if await _try_send(MessageChain([Plain(u)])):
+                sent_urls.append(u)
+
         if plan.image_path and (plan.image_first or not lines):
             abort_reason = _pre_send_abort_reason()
             if abort_reason:
@@ -867,7 +919,7 @@ class NaturalProactivePlugin(Star):
             if abort_reason:
                 self._skip(plan.umo, abort_reason)
                 break
-            if sent_image or index > 0:
+            if sent_pre_media or sent_urls or sent_image or index > 0:
                 gap = max(1.2, min(3.8, math.log(max(2, len(line) + 1), 2.1)))
                 await asyncio.sleep(gap)
                 abort_reason = _pre_send_abort_reason()
@@ -878,18 +930,25 @@ class NaturalProactivePlugin(Star):
             if index == len(lines) - 1 and plan.image_path and not sent_image:
                 chain.file_image(str(plan.image_path))
             if not await _try_send(chain):
-                if not sent_lines and not sent_image:
+                if not sent_lines and not sent_image and not sent_pre_media and not sent_urls:
                     return False
                 break
             sent_lines.append(line)
             if index == len(lines) - 1 and plan.image_path and not sent_image:
                 sent_image = True
 
-        if not sent_lines and not sent_image:
+        if not sent_lines and not sent_image and not sent_pre_media and not sent_urls:
             return False
 
         if record:
-            text = "\n".join(sent_lines)
+            recorded_parts = list(sent_lines)
+            if sent_pre_media and fallback_url and fallback_url not in "\n".join(recorded_parts):
+                recorded_parts.insert(0, f"[分享链接: {fallback_url}]")
+            elif sent_urls:
+                for u in reversed(sent_urls):
+                    if u not in "\n".join(recorded_parts):
+                        recorded_parts.insert(0, u)
+            text = "\n".join(recorded_parts)
             next_allowed = next_jittered_timestamp(
                 now_ts,
                 min_gap_sec=policy.global_min_gap_seconds,
